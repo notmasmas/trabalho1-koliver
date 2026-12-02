@@ -59,20 +59,44 @@ def nome_unico():
 class GeradorChegadas(threading.Thread):
     # Pinho: Gera quantidade pacientes, com pausas aleatórias entre eles.
 
-    def __init__(self, chegada, quantidade, pausa=(0.05, 0.6), parar=None):
+    def __init__(self, chegada, quantidade, pausa=(0.05, 0.6), parar=None,
+                 nomes_agendados=None):
+        """nomes_agendados: SorteioNomes com pacientes que TÊM consulta hoje
+        no servidor real (Entrega 2). Sem ele, os nomes são inventados."""
         super().__init__(name="GeradorChegadas", daemon=True)
         self.chegada, self.quantidade, self.pausa = chegada, quantidade, pausa
         self._parar = parar or threading.Event()
+        self.nomes_agendados = nomes_agendados
 
     def run(self):
         for _ in range(self.quantidade):
             if self._parar.wait(random.uniform(*self.pausa)):
                 # PINHO: pausa aleatória entre chegadas == realismo
                 return
+            agendada = random.random() < 0.5
+            nome = None
+            if agendada and self.nomes_agendados is not None:
+                nome = self.nomes_agendados.sortear()
             self.chegada.solicitar(
-                nome_unico(),
-                agendada=random.random() < 0.5,
-                prioritario=random.random() < 0.3) 
+                nome or nome_unico(),
+                agendada=agendada,
+                prioritario=random.random() < 0.3)
+
+
+class SorteioNomes:
+    """Sorteia, SEM repetição, nomes de pacientes agendados para hoje.
+    Vários geradores podem rodar juntos (botão da GUI), então a lista é
+    protegida por mutex: dois geradores nunca sorteiam o mesmo paciente."""
+
+    def __init__(self, nomes):
+        self._nomes = list(nomes)
+        self._mutex = threading.Lock()
+
+    def sortear(self):
+        with self._mutex:
+            if not self._nomes:
+                return None
+            return self._nomes.pop(random.randrange(len(self._nomes)))
 
 """
 simulados.py - Substitutos da Entrega 1 para o que só existirá na Entrega 2.

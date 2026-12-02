@@ -7,7 +7,6 @@ from tkinter.scrolledtext import ScrolledText
 import config
 from contador import FIM_DO_DIA, aceita_chegada, horario_str, turno_de
 from fila_sync import FilaFIFO
-from simulados import GeradorChegadas
 
 ATUALIZACAO_MS = 150            # HELENA: de quanto em quanto tempo a GUI vai atualizar com snapshots dos dados
 MAX_LINHAS_LOG = 800
@@ -85,7 +84,7 @@ class JanelaTerminal:
                    command=lambda: self._chegou(False)).pack(fill="x", pady=1)
         ttk.Separator(fc).pack(fill="x", pady=6)
         ttk.Button(fc, text="Simular 10 chegadas aleatórias",
-                   command=lambda: GeradorChegadas(self.sis.chegada, 10).start()
+                   command=lambda: self.sis.gerador(10).start()
                    ).pack(fill="x")
         self.lbl_chegada = ttk.Label(fc, text="", wraplength=300, foreground="#555")
         self.lbl_chegada.pack(anchor="w", pady=(6, 0))

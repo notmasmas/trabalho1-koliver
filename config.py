@@ -17,3 +17,26 @@ FRACAO_ATENDIMENTO = (0.4, 0.8)
 
 # Atraso simulado da "rede" do mock do servidor (segundos).
 LATENCIA_MOCK = (0.05, 0.3)
+
+# ------------------------------------------------------------------ Entrega 2
+# Horários em que há consulta (valores do contador): manhã 0-3, tarde 6-9.
+HORARIOS_CONSULTA = (0, 1, 2, 3, 6, 7, 8, 9)
+
+# A agenda do servidor cobre os próximos 3 meses.
+DIAS_AGENDA = 90
+
+# Arquivo texto da agenda (carregado na inicialização do Servidor).
+ARQUIVO_AGENDA = "dados/agenda.txt"
+
+# De quantos em quantos segundos a Thread de Persistência grava a agenda.
+INTERVALO_PERSISTENCIA = 5.0
+
+# Dia de operação do sistema (D). O servidor agenda a partir de D + 1.
+# O dia 1 corresponde à data "inicio" gravada no arquivo da agenda.
+DIA_CORRENTE = 1
+
+# Número de secretárias (mínimo 3, enunciado Tabela 1).
+NUM_SECRETARIAS = 3
+
+# Chance de uma secretária em modo automático confirmar a proposta.
+PROB_CONFIRMAR_AUTO = 0.8
