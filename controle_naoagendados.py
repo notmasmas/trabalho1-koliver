@@ -18,7 +18,8 @@ próximo turno.
     bloqueio indefinido (a thread nunca espera uma fila específica).
 
 LOCKS: `_mutex` protege só `_pronto`; o escalonador tem o seu para `_cont`;
-cada fila tem o seu. Nenhum é segurado enquanto se pega outro.
+cada fila tem o seu. A seleção e o registro do atendimento usam o mesmo
+lock do relógio para respeitar o fim do expediente.
 
 PROTOCOLO DO FRONT END DO PLANTONISTA (1 OK por ciclo):
     ok_plantonista() -> espera nome -> atende -> ok_plantonista() -> ...
@@ -64,11 +65,17 @@ class ControleNaoAgendados(threading.Thread):
         with self._mutex:
             return self._pronto
 
+    def desconectar(self):
+        with self.estado.contador.instante():
+            with self._mutex:
+                self._pronto = False
+            self.estado.atendimentos.terminar(PLANTONISTA)
+
     def parar(self):
         self._parar.set()
 
     def _ao_tick(self, evento, valor, dia):
-        if evento == "reinicio":
+        if evento == "fim_dia":
             self.escalonador.reiniciar()
         self.estado.sinal_nao_agendados.release()        # reavalia turno
 
@@ -82,18 +89,18 @@ class ControleNaoAgendados(threading.Thread):
 
     def _despachar(self):
         est = self.estado
-        if not self.pronto():
-            return                          # ninguém pediu paciente ainda
-        if not pode_atender(est.contador.ler()):
-            return                          # fora do turno: OK fica guardado
-        pac = self.escalonador.proximo(est.prioritarios, est.comuns)
-        if pac is None:
-            return                          # sem paciente: OK fica guardado
-
-        with self._mutex:
-            self._pronto = False            # consumiu o OK
-        est.atendimentos.iniciar(PLANTONISTA, pac.nome)   # ANTES de enviar
-        self.canal.put(pac.nome)
+        with est.contador.instante() as (valor, _, _):
+            if not pode_atender(valor) or not self.pronto():
+                return
+            pac = self.escalonador.proximo(est.prioritarios, est.comuns)
+            if pac is None:
+                return
+            with self._mutex:
+                self._pronto = False
+            est.atendimentos.iniciar(PLANTONISTA, pac.nome)
+        if self.canal.put(pac.nome) is False:
+            est.atendimentos.terminar(PLANTONISTA)
+            return
         tipo = "prioritário" if pac.prioritario else "comum"
         est.emitir("atendimento",
                    f"Plantonista chamou {pac.nome} ({tipo}; chegou às "

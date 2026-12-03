@@ -46,6 +46,7 @@ def montar(args):
     """Cria canais e processos. Devolve (fila, processos, conexoes_do_pai)."""
     ctx = mp.get_context("spawn")
     fila = ctx.Queue()
+    dia = ctx.Value("i", config.DIA_CORRENTE)    # Terminal avança, Servidor lê
     pai = []                                   # pontas que o pai deve fechar
 
     def pipe(duplex=True):
@@ -90,12 +91,12 @@ def montar(args):
     p_srv = ctx.Process(target=servidor.executar, name="Servidor",
                         args=(fila, conns_servidor, args.agenda,
                               args.persistencia, not args.sem_gui),
-                        kwargs={"pos": next(proxima)})
+                        kwargs={"pos": next(proxima), "dia_compartilhado": dia})
     nomes = agenda_mod.pacientes_do_dia(args.agenda, config.MEDICOS, config.DIA_CORRENTE)
     p_term = ctx.Process(target=terminal.executar_integrado, name="Terminal",
                          args=(fila, term_srv, conexoes_fe, args.intervalo, args.n,
                                not args.sem_gui, args.duracao, args.chegadas, nomes),
-                         kwargs={"pos": next(proxima)})
+                         kwargs={"pos": next(proxima), "dia_compartilhado": dia})
     return fila, p_srv, p_term, procs, pai
 
 
@@ -159,11 +160,11 @@ def encerrar(fila, p_srv, p_term, outros):
     p_term.join(3)
     if p_srv.is_alive():
         fila.put((P.ENCERRAR,))          # o servidor grava a agenda e sai
-        p_srv.join(8)
+    p_srv.join()
     prazo = time.time() + 3              # FEs saem sozinhos ao receber FIM/EOF
     for p in outros:
         p.join(max(0.1, prazo - time.time()))
-    for p in [p_srv] + outros:
+    for p in outros:
         if p.is_alive():
             p.terminate()
             p.join(1)

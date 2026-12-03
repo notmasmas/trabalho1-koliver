@@ -70,9 +70,10 @@ class SlotsPlantonista:
 
 class Atendimentos:
 
-    def __init__(self):
+    def __init__(self, notificar_termino):
         self._mutex = threading.Lock()
         self._dados = {}
+        self._notificar_termino = notificar_termino
 
     def iniciar(self, profissional, paciente):
         with self._mutex:               # usa o mutex (seção crítica) para escrita
@@ -80,7 +81,13 @@ class Atendimentos:
 
     def terminar(self, profissional):
         with self._mutex:               # usa o mutex (seção crítica) para escrita
-            self._dados.pop(profissional, None)
+            paciente = self._dados.pop(profissional, None)
+        if paciente is not None:
+            self._notificar_termino()
+
+    def vazios(self):
+        with self._mutex:
+            return not self._dados
 
     def snapshot(self):
         with self._mutex:               # usa o mutex (seção crítica) para leitura
@@ -98,7 +105,7 @@ class EstadoTerminal:
         self.prioritarios = FilaFIFO("prioritarios")
         self.comuns = FilaFIFO("comuns")
         self.slots = SlotsPlantonista(4)
-        self.atendimentos = Atendimentos()
+        self.atendimentos = Atendimentos(contador.notificar_termino)
         self.sinal_agendados = threading.Semaphore(0)
         self.sinal_nao_agendados = threading.Semaphore(0)
 
@@ -106,7 +113,7 @@ class EstadoTerminal:
         self._historico = []
         self._log_mutex = threading.Lock()
 
-        # Ao reiniciar o dia, as vagas do plantonista voltam a 4.
+        contador.aguardar_antes_de_reiniciar(self.atendimentos.vazios)
         contador.registrar_callback(self._ao_tick)
 
     # ---------------- eventos (log + GUI) ----------------
@@ -114,8 +121,9 @@ class EstadoTerminal:
         """fn(Evento). Ex.: a GUI empurra o evento para a sua fila."""
         self._ouvintes.append(fn)
 
-    def emitir(self, categoria, texto):
-        valor = self.contador.ler()
+    def emitir(self, categoria, texto, *, valor=None):
+        if valor is None:
+            valor = self.contador.ler()
         ev = Evento(time.time(), categoria, f"[{horario_str(valor)}] {texto}")
         with self._log_mutex:
             self._historico.append(ev)
@@ -127,18 +135,32 @@ class EstadoTerminal:
             return list(self._historico)
 
     def _ao_tick(self, evento, valor, dia):
-        if evento == "reinicio":
+        if evento == "fim_dia":
+            descartados = 0
+            for fila in (*self.agendados.values(), self.prioritarios, self.comuns):
+                while fila.try_get() is not None:
+                    descartados += 1
             self.slots.reiniciar()
-            self.emitir("info", f"Novo dia ({dia}): vagas do plantonista reiniciadas")
+            self.emitir("info", f"Fim do expediente do dia {dia} "
+                                f"({descartados} pacientes retirados das filas).")
+        elif evento == "reinicio":
+            self.emitir("info", f"Novo dia ({dia}): expediente aberto.")
 
-    def inserir_agendado(self, paciente):
-        self.agendados[paciente.medico].put(paciente)
-        self.sinal_agendados.release()
+    def inserir_agendado(self, paciente, dia=None):
+        return self._inserir(self.agendados[paciente.medico], paciente,
+                             self.sinal_agendados, dia)
 
-    def inserir_nao_agendado(self, paciente):
+    def inserir_nao_agendado(self, paciente, dia=None):
         fila = self.prioritarios if paciente.prioritario else self.comuns
-        fila.put(paciente)
-        self.sinal_nao_agendados.release()
+        return self._inserir(fila, paciente, self.sinal_nao_agendados, dia)
+
+    def _inserir(self, fila, paciente, sinal, dia):
+        with self.contador.instante():
+            if not self.contador.dia_aberto(dia):
+                return False
+            fila.put(paciente)
+        sinal.release()
+        return True
 
     # ---------------- visão para a GUI ----------------
     def snapshot_filas(self):

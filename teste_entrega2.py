@@ -12,6 +12,11 @@ e integração). Rode com:   python teste_entrega2.py
   5. Sistema completo (11 processos, sem janelas): nenhum horário
      duplicado no arquivo final, todo AGENDADO das secretárias está no
      arquivo e todo paciente chamado pelo Terminal foi atendido pelo FE.
+  6. Encerramento: cancela propostas abertas e aguarda as confirmações
+     já em andamento antes de gravar a agenda final.
+  7. Virada do dia: limpa as filas, aguarda os atendimentos e avança
+     a data do Terminal e do Servidor sem perder consultas da agenda.
+  8. Chegada: revalida o horário na admissão e preserva a fila após as 17h.
 """
 
 import datetime as dt
@@ -23,10 +28,15 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
+from queue import Queue
+from unittest.mock import patch
 
 import agenda as agenda_mod
 import config
 import protocolo as P
+from integracao import ClienteServidor
+from main import Sistema
 from servidor import Servidor
 
 MEDICOS = config.MEDICOS
@@ -82,6 +92,7 @@ class _Cliente:
 
     def pedir(self, paciente, medico):
         self.fila.put((P.AGENDAR, self.nome, paciente, medico))
+        assert self.conn.poll(5), "servidor não respondeu ao pedido"
         return self.conn.recv()
 
 
@@ -135,6 +146,230 @@ def teste_reserva_e_consulta():
     print("[OK] persistência: arquivo regravado e recarregado é idêntico à memória")
 
 
+# ---------------------------------------------------------------- 6
+def teste_encerramento_com_proposta_aberta():
+    ag = nova_agenda()
+    fila = Queue()
+    conns = {}
+    confirmada = _Cliente(conns, fila, "sec_confirma")
+    pendente = _Cliente(conns, fila, "sec_pendente")
+    confirmando = threading.Event()
+    liberar = threading.Event()
+    confirmar = ag.confirmar
+
+    def confirmar_pausado(medico, no):
+        confirmando.set()
+        assert liberar.wait(5), "confirmação bloqueada pelo teste"
+        confirmar(medico, no)
+
+    with tempfile.TemporaryDirectory() as tmp, confirmada.conn, pendente.conn:
+        arquivo = os.path.join(tmp, "agenda.txt")
+        srv = Servidor(ag, arquivo, fila, conns, intervalo_persistencia=60)
+        fechamento = threading.Thread(target=srv.encerrar, daemon=True)
+        srv.iniciar()
+        with patch.object(ag, "confirmar", confirmar_pausado):
+            try:
+                m = MEDICOS[0]
+                assert confirmada.pedir("Confirmada", m)[0] == P.PROPOSTA
+                proposta = pendente.pedir("Pendente", m)
+                assert proposta[0] == P.PROPOSTA
+                confirmada.conn.send((P.CONFIRMA,))
+                assert confirmando.wait(3)
+                fechamento.start()
+                assert pendente.conn.poll(3), "proposta ficou sem resposta no encerramento"
+                assert pendente.conn.recv()[0] == P.CANCELADO
+                pendente.conn.send((P.CONFIRMA,))   # chegou depois do cancelamento
+                fila.put((P.AGENDAR, pendente.nome, "Novo pedido", m))
+                assert not os.path.exists(arquivo), "gravou antes de concluir a confirmação"
+                assert not srv.encerrado()
+            finally:
+                liberar.set()
+                if fechamento.ident is None:
+                    fechamento.start()
+                fechamento.join(5)
+
+        assert srv.encerrado() and not fechamento.is_alive()
+        assert confirmada.conn.poll(3) and confirmada.conn.recv()[0] == P.AGENDADO
+        ag2, avisos = agenda_mod.carregar(arquivo, MEDICOS)
+        assert not avisos
+        assert ag2.consultar("Confirmada", proposta[2]) == (m, 0)
+        assert ag2.consultar("Pendente", proposta[2]) is None
+        assert ag2.consultar("Novo pedido", proposta[2]) is None
+        assert ag.snapshot(incluir_reservas=True) == ag2.snapshot()
+    print("[OK] encerramento: proposta cancelada e confirmação em andamento gravada")
+
+
+# ---------------------------------------------------------------- 7
+def teste_virada_do_dia():
+    ag = nova_agenda()
+    em_atendimento, sem_ok = MEDICOS[:2]
+    ag.carregar_consulta(em_atendimento, 1, 0, "Em atendimento")
+    ag.carregar_consulta(sem_ok, 1, 0, "Sem OK")
+    ag.carregar_consulta(sem_ok, 2, 0, "Dia seguinte")
+    dia = mp.get_context("spawn").Value("i", 1)
+    fila = Queue()
+    conns = {}
+    secretaria = _Cliente(conns, fila, "sec")
+    fechou, reabriu, na_fila = (threading.Event() for _ in range(3))
+
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        def pipe(duplex=True):
+            return tuple(stack.enter_context(c) for c in mp.Pipe(duplex))
+
+        conns[P.ID_TERMINAL], term = pipe()
+        conexoes_fe = {"medicos": {}}
+        front_ends = {}
+        for medico in (em_atendimento, sem_ok, "Plantonista"):
+            ok_rx, ok_tx = pipe(False)
+            pac_rx, pac_tx = pipe(False)
+            front_ends[medico] = (ok_tx, pac_rx)
+            if medico == "Plantonista":
+                conexoes_fe["plantonista"] = (ok_rx, pac_tx)
+            else:
+                conexoes_fe["medicos"][medico] = (ok_rx, pac_tx)
+
+        stack.enter_context(secretaria.conn)
+        arquivo = os.path.join(tmp, "agenda.txt")
+        agenda_mod.salvar(ag, arquivo)
+        srv = Servidor(ag, arquivo, fila, conns, dia_compartilhado=dia)
+        sis = Sistema(intervalo=0.1, servidor=ClienteServidor(fila, term),
+                      conexoes_fe=conexoes_fe, dia_compartilhado=dia)
+
+        def registrar_virada(evento, valor, dia_atual):
+            if dia_atual == 1 and evento == "fim_dia":
+                fechou.set()
+            elif dia_atual == 2 and evento == "reinicio":
+                reabriu.set()
+
+        sis.contador.registrar_callback(registrar_virada)
+        sis.estado.registrar_ouvinte(
+            lambda ev: na_fila.set() if ev.categoria == "chegada" and "Sem OK:" in ev.texto
+            else None)
+        srv.iniciar()
+        sis.iniciar()
+        try:
+            ok_em_atendimento, pacientes = front_ends[em_atendimento]
+            ok_em_atendimento.send((P.PRONTO,))
+            sis.chegada.solicitar("Em atendimento", agendada=True)
+            sis.chegada.solicitar("Sem OK", agendada=True)
+            assert pacientes.poll(3) and pacientes.recv()[:2] == (P.PACIENTE, "Em atendimento")
+            assert na_fila.wait(3)
+            assert sis.estado.snapshot_filas()["agendados"][sem_ok] == ["Sem OK"]
+
+            assert fechou.wait(3)
+            assert not reabriu.wait(0.25), "reabriu antes de receber TERMINEI"
+            assert srv.dia_corrente == sis.contador.snapshot()[1] == 1
+            assert not any(sis.estado.snapshot_filas()["agendados"].values())
+            ok_sem_espera, pacientes = front_ends[sem_ok]
+            ok_sem_espera.send((P.PRONTO,))
+            ok_em_atendimento.send((P.TERMINEI, "Em atendimento"))
+            assert reabriu.wait(3)
+            assert srv.dia_corrente == sis.contador.snapshot()[1] == 2
+
+            sis.chegada.solicitar("Dia seguinte", agendada=True)
+            assert pacientes.poll(3) and pacientes.recv()[:2] == (P.PACIENTE, "Dia seguinte")
+            proposta = secretaria.pedir("Novo agendamento", sem_ok)
+            assert proposta[:3] == (P.PROPOSTA, sem_ok, 3)
+            secretaria.conn.send((P.CONFIRMA,))
+            assert secretaria.conn.poll(3) and secretaria.conn.recv()[0] == P.AGENDADO
+        finally:
+            sis.parar()
+            sis.receptor.join(3)
+            srv.encerrar()
+
+        recarregada, avisos = agenda_mod.carregar(arquivo, MEDICOS)
+        assert not avisos and recarregada.snapshot() == ag.snapshot()
+        assert recarregada.consultar("Sem OK", 1) == (sem_ok, 0)
+        assert recarregada.consultar("Novo agendamento", 3) == (sem_ok, 0)
+    print("[OK] virada: filas limpas, atendimento concluído, D sincronizado e agenda preservada")
+
+
+# ---------------------------------------------------------------- 8
+def teste_revalida_chegada():
+    ag = nova_agenda()
+    m = MEDICOS[0]
+    ag.carregar_consulta(m, 1, 6, "Intervalo")
+    ag.carregar_consulta(m, 1, 7, "Atrasada")
+    ag.carregar_consulta(m, 1, 8, "Admitida")
+    ag.carregar_consulta(MEDICOS[1], 1, 8, "Corte das 17h")
+    ag.carregar_consulta(m, 2, 8, "Dia anterior")
+    fila = Queue()
+    consultas, liberar, resultados = Queue(), Queue(), Queue()
+    consultar = ag.consultar
+
+    def consultar_pausado(nome, dia):
+        consultas.put((nome, dia))
+        liberar.get(timeout=5)
+        return consultar(nome, dia)
+
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        lado_srv, lado_term = (stack.enter_context(c) for c in mp.Pipe())
+        srv = Servidor(ag, os.path.join(tmp, "agenda.txt"), fila, {P.ID_TERMINAL: lado_srv})
+        sis = Sistema(servidor=ClienteServidor(fila, lado_term))
+
+        def acertar_relogio(valor, dia):
+            # O teste avança o relógio manualmente enquanto o pipe espera.
+            with sis.contador.instante():
+                sis.contador._valor = valor
+                sis.contador._dia = dia
+
+        def pedir(nome, inicio, fim, *, dia=1, dia_retorno=None):
+            acertar_relogio(inicio, dia)
+            sis.chegada.solicitar(nome, agendada=True)
+            assert consultas.get(timeout=3) == (nome, dia)
+            acertar_relogio(fim, dia if dia_retorno is None else dia_retorno)
+            liberar.put(None)
+            return resultados.get(timeout=3)
+
+        def registrar(ev):
+            if ev.categoria in ("chegada", "recusa"):
+                resultados.put(ev)
+
+        def perguntar_pausado(nome):
+            consultas.put(nome)
+            liberar.get(timeout=5)
+            return True
+
+        sis.estado.registrar_ouvinte(registrar)
+        srv.iniciar()
+        sis.chegada.start()
+        sis.ctl_agendados.start()
+        with patch.object(ag, "consultar", consultar_pausado):
+            try:
+                ev = pedir("Intervalo", 3, 4)
+                assert ev.categoria == "recusa" and "fechada" in ev.texto
+                ev = pedir("Atrasada", 7, 8)
+                assert ev.categoria == "recusa" and "horário já passou" in ev.texto
+                assert pedir("Admitida", 8, 8).categoria == "chegada"
+                ev = pedir("Corte das 17h", 8, 9)
+                assert ev.categoria == "recusa" and "17:00" in ev.texto
+                assert sis.estado.snapshot_filas()["agendados"][MEDICOS[1]] == []
+                sis.ctl_agendados.ok_medico(m)
+                assert sis.canais_medicos[m].get(timeout=3) == "Admitida"
+                assert sis.estado.agendados[m].vazia()
+
+                ev = pedir("Dia anterior", 8, 0, dia=2, dia_retorno=3)
+                assert ev.categoria == "recusa" and "dia do pedido" in ev.texto
+                assert sis.estado.agendados[m].vazia()
+
+                sis.chegada.perguntar_prioridade = perguntar_pausado
+                acertar_relogio(8, 3)
+                sis.chegada.solicitar("Prioridade pendente", agendada=False)
+                assert consultas.get(timeout=3) == "Prioridade pendente"
+                acertar_relogio(9, 3)
+                liberar.put(None)
+                assert resultados.get(timeout=3).categoria == "recusa"
+                snap = sis.estado.snapshot_filas()
+                assert snap["prioritarios"] == [] and snap["slots"]["tarde"] == 4
+            finally:
+                liberar.put(None)
+                sis.parar()
+                sis.chegada.join(3)
+                sis.ctl_agendados.join(3)
+                srv.encerrar()
+    print("[OK] chegada: revalida dia, turno, atraso e corte; fila segue elegível às 17h")
+
+
 # ---------------------------------------------------------------- 5
 def teste_sistema_completo():
     tmp = tempfile.mkdtemp()
@@ -178,5 +413,8 @@ def teste_sistema_completo():
 if __name__ == "__main__":
     teste_concorrencia_multilista()
     teste_reserva_e_consulta()
+    teste_encerramento_com_proposta_aberta()
+    teste_virada_do_dia()
+    teste_revalida_chegada()
     teste_sistema_completo()
     print("Todos os testes da Entrega 2 passaram.")

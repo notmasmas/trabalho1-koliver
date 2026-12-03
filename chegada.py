@@ -3,22 +3,20 @@ chegada.py - Thread Atendimento de Chegada (produtor das filas).
 
 Fluxo (enunciado 5.3.2.1):
   Consulta AGENDADA:     pergunta ao servidor (X, D) -> (Y, horário) | None
-                         horário >= contador -> insere na fila do médico Y
-                         senão               -> "sem horário agendado"
+                         horário >= contador atual -> insere na fila do médico Y
+                         horário < contador atual  -> recusa por atraso
   Consulta NÃO AGENDADA: há slot no turno? -> pergunta comum/prioritário
-                         -> insere no fim da fila -> decrementa slot
+                         -> reserva vaga no turno corrente e insere no fim da fila
 
 Regras gerais: nenhuma chegada com contador >= 9 nem em 4, 5 ou 10.
 
 Entrada: quem quiser simular uma chegada (GUI ou teste) chama
-`solicitar(...)`, que coloca um pedido numa FilaFIFO própria (passo 1).
+`solicitar(...)`, que registra o dia e o horário em uma FilaFIFO própria.
 A thread dorme nessa fila (semáforo) enquanto não há pacientes.
 
-DECISÃO DE PROJETO: o contador é lido UMA vez, no instante da chegada
-(snapshot). Esse valor vale para admitir o paciente e para comparar com o
-horário agendado, mesmo que a consulta ao servidor demore e o relógio
-avance nesse meio tempo. Isso evita que a regra mude no meio do
-processamento de um mesmo paciente.
+O horário do pedido fica no registro do paciente. A admissão usa o dia e
+o horário correntes, na mesma seção crítica que insere na fila, depois da
+resposta do servidor ou da decisão de prioridade.
 """
 
 import threading
@@ -29,11 +27,19 @@ from contador import aceita_chegada, horario_str, turno_de
 from estado import EstadoTerminal, Paciente
 from fila_sync import FilaFIFO
 
+NOMES_TURNO = {"manha": "manhã", "tarde": "tarde"}
+
+
+def _sem_vagas(turno):
+    return f"não há mais atendimentos no turno da {NOMES_TURNO[turno]}"
+
 
 @dataclass
 class PedidoChegada:
     nome: str
     agendada: bool
+    valor: int
+    dia: int
     prioritario: Optional[bool] = None  # só usado em consulta não agendada
 
 
@@ -45,13 +51,27 @@ class ThreadChegada(threading.Thread):
         self.pedidos = FilaFIFO("pedidos_chegada")
         self._parar = threading.Event()
         self.perguntar_prioridade = None
+        estado.contador.registrar_callback(self._ao_tick)
 
     # ---------- API para a GUI / testes ----------
     def solicitar(self, nome, agendada, prioritario=None):
-        self.pedidos.put(PedidoChegada(nome, agendada, prioritario))
+        est = self.estado
+        with est.contador.instante() as (valor, dia, _):
+            if self._parar.is_set():
+                return
+            motivo = self._motivo_recusa(valor, dia)
+            if motivo is None:
+                self.pedidos.put(PedidoChegada(nome, agendada, valor, dia, prioritario))
+                return
+        est.emitir("recusa", f"{nome}: {motivo}.", valor=valor)
 
     def parar(self):
         self._parar.set()
+
+    def _ao_tick(self, evento, valor, dia):
+        if evento == "fim_dia":
+            while self.pedidos.try_get() is not None:
+                pass
 
     # ---------- thread ----------
     def run(self):
@@ -63,61 +83,77 @@ class ThreadChegada(threading.Thread):
 
     def _atender(self, ped: PedidoChegada):
         est = self.estado
-        valor, dia, _ = est.contador.snapshot()      # leitura única e consistente
-
-        if not aceita_chegada(valor):
-            if valor >= 9 and valor != 10:
-                motivo = "a clínica não aceita mais pacientes após 17:00"
-            else:
-                motivo = "a clínica está fechada neste horário"
-            est.emitir("recusa", f"{ped.nome}: {motivo}.")
+        with est.contador.instante() as (valor, _, _):
+            motivo = self._motivo_recusa(valor, ped.dia)
+            if motivo is None and not ped.agendada:
+                turno = turno_de(valor)
+                if not est.slots.restantes(turno):
+                    motivo = _sem_vagas(turno)
+        if motivo is not None:
+            est.emitir("recusa", f"{ped.nome}: {motivo}.", valor=valor)
             return
-
         if ped.agendada:
-            self._agendada(ped, valor, dia)
+            self._agendada(ped)
         else:
-            self._nao_agendada(ped, valor)
+            self._nao_agendada(ped)
+
+    def _motivo_recusa(self, valor, dia):
+        if not self.estado.contador.dia_aberto(dia):
+            return "o expediente do dia do pedido já encerrou"
+        if valor == 9:
+            return "a clínica não aceita novas chegadas a partir das 17:00"
+        if not aceita_chegada(valor):
+            return "a clínica está fechada neste horário"
+        return None
 
     # ---------- consulta agendada ----------
-    def _agendada(self, ped, valor, dia):
+    def _agendada(self, ped):
         est = self.estado
-        resp = self.servidor.consultar_agendamento(ped.nome, dia)   # pode demorar
-
-        if resp is None:
-            est.emitir("recusa", f"{ped.nome}: não tem consulta agendada para hoje.")
-        elif resp.medico not in est.agendados:
-            est.emitir("recusa", f"{ped.nome}: médico desconhecido '{resp.medico}'.")
-        elif resp.horario < valor:                                  # sem tolerância
-            est.emitir("recusa",
-                       f"{ped.nome}: consulta era às {horario_str(resp.horario)}; "
-                       f"horário já passou (não há tolerância de atraso).")
+        resp = self.servidor.consultar_agendamento(ped.nome, ped.dia)
+        with est.contador.instante() as (valor, _, _):
+            motivo = self._motivo_recusa(valor, ped.dia)
+            if motivo is None:
+                if resp is None:
+                    motivo = "não tem consulta agendada para hoje"
+                elif resp.medico not in est.agendados:
+                    motivo = f"médico desconhecido '{resp.medico}'"
+                elif resp.horario < valor:
+                    motivo = (f"consulta era às {horario_str(resp.horario)}; "
+                              "horário já passou (não há tolerância de atraso)")
+                else:
+                    pac = Paciente(ped.nome, medico=resp.medico,
+                                   horario=resp.horario, chegada=ped.valor)
+                    est.inserir_agendado(pac, ped.dia)
+        if motivo is not None:
+            est.emitir("recusa", f"{ped.nome}: {motivo}.", valor=valor)
         else:
-            pac = Paciente(ped.nome, medico=resp.medico,
-                           horario=resp.horario, chegada=valor)
-            est.inserir_agendado(pac)
             est.emitir("chegada",
                        f"{ped.nome}: consulta agendada com {resp.medico} "
-                       f"às {horario_str(resp.horario)}. Aguarde ser chamado.")
+                       f"às {horario_str(resp.horario)}. Aguarde ser chamado.",
+                       valor=valor)
 
     # ---------- consulta não agendada ----------
-    def _nao_agendada(self, ped, valor):
+    def _nao_agendada(self, ped):
         est = self.estado
-        turno = turno_de(valor)
-        nome_turno = "manhã" if turno == "manha" else "tarde"
-
-        # 'há vaga?' + 'decrementa' em UM passo atômico (evita race condition)
-        if not est.slots.reservar(turno):
-            est.emitir("recusa",
-                       f"{ped.nome}: não há mais atendimentos no turno da {nome_turno}.")
-            return
-
         prioritario = ped.prioritario
         if prioritario is None and self.perguntar_prioridade is not None:
             prioritario = self.perguntar_prioridade(ped.nome)
 
-        pac = Paciente(ped.nome, prioritario=bool(prioritario), chegada=valor)
-        est.inserir_nao_agendado(pac)
+        pac = Paciente(ped.nome, prioritario=bool(prioritario), chegada=ped.valor)
+        with est.contador.instante() as (valor, _, _):
+            motivo = self._motivo_recusa(valor, ped.dia)
+            if motivo is None:
+                turno = turno_de(valor)
+                if est.slots.reservar(turno):
+                    est.inserir_nao_agendado(pac, ped.dia)
+                    restantes = est.slots.restantes(turno)
+                else:
+                    motivo = _sem_vagas(turno)
+        if motivo is not None:
+            est.emitir("recusa", f"{ped.nome}: {motivo}.", valor=valor)
+            return
         tipo = "prioritário" if prioritario else "comum"
         est.emitir("chegada",
                    f"{ped.nome}: consulta não agendada ({tipo}). "
-                   f"Vagas restantes na {nome_turno}: {est.slots.restantes(turno)}.")
+                   f"Vagas restantes na {NOMES_TURNO[turno]}: {restantes}.",
+                   valor=valor)

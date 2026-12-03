@@ -61,9 +61,11 @@ class CanalPipe:
         try:
             with self._mutex:
                 self.conn.send((P.PACIENTE, nome, float(self.obter_tick())))
+            return True
         except (BrokenPipeError, OSError):
             if self.estado is not None:
                 self.estado.emitir("recusa", f"Front end desconectado; {nome} não foi enviado.")
+            return False
 
     def fechar(self):
         try:
@@ -98,6 +100,10 @@ class ReceptorFrontEnds(threading.Thread):
                     msg = conn.recv()
                 except (EOFError, OSError):
                     del self._origem[conn]
+                    if quem is None:
+                        self.ctl_na.desconectar()
+                    else:
+                        self.ctl_ag.desconectar(quem)
                     self.estado.emitir("info", f"Front end de {quem or 'Plantonista'} "
                                                f"desconectou.")
                     continue
@@ -106,8 +112,8 @@ class ReceptorFrontEnds(threading.Thread):
     def _tratar(self, medico, msg):
         nome = medico or "Plantonista"
         if msg[0] == P.TERMINEI:
-            self.estado.atendimentos.terminar(nome)
             self.estado.emitir("info", f"{nome} terminou o atendimento de {msg[1]}.")
+            self.estado.atendimentos.terminar(nome)
         elif msg[0] == P.PRONTO:
             if medico is None:
                 self.ctl_na.ok_plantonista()

@@ -17,7 +17,7 @@ THREADS
 
 O servidor NÃO tem acesso ao Contador de Tempo: não compara horários com o
 "agora" (quem faz isso é o Terminal). O único "tempo" que ele conhece é o
-dia de operação D (config.DIA_CORRENTE), usado para agendar a partir de D+1.
+dia de operação D, compartilhado com o Terminal, usado para agendar a partir de D+1.
 
 RECURSOS COMPARTILHADOS E PRIMITIVAS
   multilista (sub-lista de cada médico) -> mutex por médico (agenda.py)
@@ -29,8 +29,8 @@ RECURSOS COMPARTILHADOS E PRIMITIVAS
 
 ORDEM DE TRAVAMENTO (para não haver deadlock):
   sessão do cliente  ->  mutex de UM médico  ->  mutex folha (versão)
-  O arquivo é travado sem nenhum mutex de médico seguro (a persistência
-  primeiro copia a agenda médico por médico, solta tudo, e só então grava).
+  A persistência segura o mutex do arquivo desde a cópia, para ordenar as
+  gravações. Copia a agenda médico por médico e grava sem mutex de médico.
   Nenhuma thread segura o mutex de um médico enquanto espera um pipe.
 """
 
@@ -49,7 +49,7 @@ from registro import Registro, ouvinte_stdout
 class Servidor:
     def __init__(self, agenda, arquivo, fila_requisicoes, conexoes,
                  intervalo_persistencia=config.INTERVALO_PERSISTENCIA,
-                 dia_corrente=config.DIA_CORRENTE, registro=None):
+                 dia_corrente=config.DIA_CORRENTE, registro=None, dia_compartilhado=None):
         """
         conexoes : {id_cliente: Connection} - pipe de cada cliente
                    (secretárias e terminal), usado para as respostas.
@@ -59,7 +59,8 @@ class Servidor:
         self.fila = fila_requisicoes
         self.conexoes = dict(conexoes)
         self.intervalo_persistencia = intervalo_persistencia
-        self.dia_corrente = dia_corrente
+        self._dia_corrente = dia_corrente
+        self._dia_compartilhado = dia_compartilhado
         self.reg = registro or Registro()
 
         # Um mutex por cliente: garante que só UMA thread usa o pipe de um
@@ -72,6 +73,9 @@ class Servidor:
         self._versao_salva = agenda.versao()
         self._ultima_gravacao = None
         self._parar = threading.Event()
+        self._encerrado = threading.Event()
+        self._encerrar_mutex = threading.Lock()
+        self._atendentes = []  # mantida pela Thread Principal até o seu join
 
         self.t_principal = threading.Thread(target=self._loop_principal,
                                             name="ThreadPrincipal", daemon=True)
@@ -79,25 +83,42 @@ class Servidor:
                                                name="ThreadPersistencia", daemon=True)
 
     # ------------------------------------------------------------ ciclo
+    @property
+    def dia_corrente(self):
+        if self._dia_compartilhado is not None:
+            return self._dia_compartilhado.value
+        return self._dia_corrente
+
     def iniciar(self):
         self.t_persistencia.start()
         self.t_principal.start()
+        dia = self.dia_corrente
         self.reg.emitir("info", f"Servidor no ar. Agenda de {len(self.conexoes)} "
-                                f"clientes; dia de operação D={self.dia_corrente} "
-                                f"({self.agenda.data_str(self.dia_corrente)}).")
+                                f"clientes; dia de operação D={dia} "
+                                f"({self.agenda.data_str(dia)}).")
 
     def encerrar(self):
-        """Pede para a Thread Principal parar (pela própria fila, para não
-        perder pedidos que já estejam nela) e faz a gravação final."""
-        if not self._parar.is_set():
-            self.fila.put((P.ENCERRAR,))
-        self.t_principal.join(timeout=5)
-        self._parar.set()
-        self.t_persistencia.join(timeout=5)
-        self.persistir(forcar=True)
+        """Bloqueia novos pedidos, aguarda as sessões e grava a agenda final."""
+        with self._encerrar_mutex:
+            if self._encerrado.is_set():
+                return
+            if not self._parar.is_set():
+                self._parar.set()
+                self.fila.put((P.ENCERRAR,))  # acorda a Thread Principal
+            self.t_principal.join()
+            for t in self._atendentes:
+                t.join()
+            self.t_persistencia.join()
+            self.persistir(forcar=True, final=True)
+            for conn in self.conexoes.values():
+                conn.close()
+            self._encerrado.set()
+
+    def encerrando(self):
+        return self._parar.is_set()
 
     def encerrado(self):
-        return self._parar.is_set()
+        return self._encerrado.is_set()
 
     # ------------------------------------------------------------ principal
     def _loop_principal(self):
@@ -106,10 +127,12 @@ class Servidor:
                 msg = self.fila.get()                 # bloqueia: sem busy-wait
             except (EOFError, OSError):
                 break
-            if not msg or msg[0] == P.ENCERRAR:
+            if self._parar.is_set() or not msg or msg[0] == P.ENCERRAR:
                 break
+            self._atendentes = [t for t in self._atendentes if t.is_alive()]
             t = threading.Thread(target=self._atender, args=(msg,), daemon=True,
                                  name=f"Atendente-{msg[0]}-{msg[1]}")
+            self._atendentes.append(t)
             with self._ativos_mutex:
                 self._ativos += 1
             t.start()
@@ -126,6 +149,8 @@ class Servidor:
                 return
             # Uma sessão por cliente de cada vez (ver _sessao_mutex).
             with self._sessao_mutex[cliente]:
+                if self._parar.is_set():
+                    return
                 if tipo == P.AGENDAR:
                     self._agendar(conn, cliente, paciente=msg[2], medico=msg[3])
                 elif tipo == P.CONSULTAR:
@@ -155,22 +180,31 @@ class Servidor:
             return
 
         data = self.agenda.data_str(no.dia)
-        conn.send((P.PROPOSTA, medico, no.dia, data, no.horario))
-        self.reg.emitir("info", f"{cliente}: proposto {medico} em {data} "
-                                f"{8 + no.horario:02d}:00 para {paciente} (reservado).")
+        resposta = None
         try:
-            resposta = conn.recv()               # sem timeout (premissa 9)
-        except (EOFError, OSError):
-            self.agenda.cancelar(medico, no)     # libera a reserva
-            raise
+            conn.send((P.PROPOSTA, medico, no.dia, data, no.horario))
+            self.reg.emitir("info", f"{cliente}: proposto {medico} em {data} "
+                                    f"{8 + no.horario:02d}:00 para {paciente} (reservado).")
+            # A proposta não expira. A espera acorda para verificar o encerramento.
+            while not self._parar.is_set():
+                if conn.poll(0.1) and not self._parar.is_set():
+                    resposta = conn.recv()
+                    break
+            if resposta and resposta[0] == P.CONFIRMA:
+                self.agenda.confirmar(medico, no)
+                conn.send((P.AGENDADO, medico, no.dia, data, no.horario))
+                self.reg.emitir("ok", f"{cliente}: AGENDADO {paciente} com {medico} "
+                                      f"em {data} {8 + no.horario:02d}:00.")
+                return
+        finally:
+            if not no.confirmada:
+                self.agenda.cancelar(medico, no)
 
-        if resposta and resposta[0] == P.CONFIRMA:
-            self.agenda.confirmar(medico, no)
-            conn.send((P.AGENDADO, medico, no.dia, data, no.horario))
-            self.reg.emitir("ok", f"{cliente}: AGENDADO {paciente} com {medico} "
-                                  f"em {data} {8 + no.horario:02d}:00.")
+        if resposta is None and self._parar.is_set():
+            motivo = "Proposta cancelada por encerramento do servidor."
+            self.reg.emitir("recusa", f"{cliente}: {motivo} Paciente: {paciente}.")
+            conn.send((P.CANCELADO, motivo))
         else:
-            self.agenda.cancelar(medico, no)     # negativa: desfaz e encerra
             self.reg.emitir("recusa", f"{cliente}: recusou {data} "
                                       f"{8 + no.horario:02d}:00; sessão encerrada.")
 
@@ -191,12 +225,14 @@ class Servidor:
         while not self._parar.wait(self.intervalo_persistencia):
             self.persistir()
 
-    def persistir(self, forcar=False):
-        versao = self.agenda.versao()
-        if versao == self._versao_salva and not forcar:
-            return False                                  # nada mudou
-        copia = self.agenda.snapshot()                    # 1 médico por vez
-        with self._arquivo_mutex:                         # nenhum mutex de médico seguro
+    def persistir(self, forcar=False, *, final=False):
+        with self._arquivo_mutex:
+            if self._parar.is_set() and not final:
+                return False
+            versao = self.agenda.versao()
+            if versao == self._versao_salva and not forcar:
+                return False
+            copia = self.agenda.snapshot()
             agenda_mod.salvar(self.agenda, self.arquivo, copia)
             self._versao_salva = versao
             self._ultima_gravacao = time.time()
@@ -234,6 +270,8 @@ class JanelaServidor:
         topo.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
         self.lbl_estado = ttk.Label(topo, text="", font=("TkDefaultFont", 11, "bold"))
         self.lbl_estado.pack(anchor="w")
+        self.lbl_dia = ttk.Label(topo)
+        self.lbl_dia.pack(anchor="w")
         self.lbl_persist = ttk.Label(topo, text="")
         self.lbl_persist.pack(anchor="w")
         ttk.Button(topo, text="Gravar agora",
@@ -255,20 +293,17 @@ class JanelaServidor:
 
         fl, self.txt = G.criar_log(root)
         fl.grid(row=2, column=0, sticky="nsew", padx=8, pady=(4, 8))
-        root.protocol("WM_DELETE_WINDOW", self._fechar)
+        root.protocol("WM_DELETE_WINDOW", root.destroy)
         self._atualizar()
 
-    def _fechar(self):
-        # encerrar() espera threads: roda fora da thread da GUI
-        threading.Thread(target=self._encerrar_e_sair, daemon=True).start()
-
-    def _encerrar_e_sair(self):
-        self.srv.encerrar()
-        self.root.after(0, self.root.destroy)
-
     def _atualizar(self):
+        if self.srv.encerrando():
+            self.root.destroy()
+            return
         try:
             e = self.srv.estatisticas()
+            dia = self.srv.dia_corrente
+            self.lbl_dia.config(text=f"Dia de operação D={dia} ({self.srv.agenda.data_str(dia)})")
             self.lbl_estado.config(text=f"Threads atendentes ativas: {e['ativos']}   |   "
                                         f"pedidos tratados: {e['atendidos']}")
             quando = (time.strftime("%H:%M:%S", time.localtime(e["ultima_gravacao"]))
@@ -300,13 +335,13 @@ class JanelaServidor:
 # ====================================================================== processo
 def executar(fila_requisicoes, conexoes, arquivo=config.ARQUIVO_AGENDA,
              intervalo_persistencia=config.INTERVALO_PERSISTENCIA,
-             gui=True, log="logs/servidor.log", pos=None):
+             gui=True, log="logs/servidor.log", pos=None, dia_compartilhado=None):
     """Ponto de entrada do PROCESSO Servidor (chamado pelo sistema.py)."""
     reg = Registro(log)
     agenda_mod.garantir_arquivo(arquivo, config.MEDICOS)
     agenda, avisos = agenda_mod.carregar(arquivo, config.MEDICOS)
     srv = Servidor(agenda, arquivo, fila_requisicoes, conexoes,
-                   intervalo_persistencia, registro=reg)
+                   intervalo_persistencia, registro=reg, dia_compartilhado=dia_compartilhado)
     total = sum(len(i) for _, i in agenda.snapshot())
     reg.emitir("info", f"Agenda carregada de {arquivo}: {total} consultas "
                        f"({len(avisos)} linhas ignoradas).")
@@ -318,14 +353,17 @@ def executar(fila_requisicoes, conexoes, arquivo=config.ARQUIVO_AGENDA,
         import gui_comum
         gui_comum.posicionar(root, pos)
         srv.iniciar()
-        root.mainloop()
-        if not srv.encerrado():
+        try:
+            root.mainloop()
+        finally:
             srv.encerrar()
     else:
         reg.registrar_ouvinte(ouvinte_stdout("[servidor] "))
         srv.iniciar()
-        srv.t_principal.join()            # termina quando chegar ENCERRAR
-        srv.encerrar()
+        try:
+            srv.t_principal.join()        # termina quando chegar ENCERRAR
+        finally:
+            srv.encerrar()
 
 
 if __name__ == "__main__":

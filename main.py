@@ -32,9 +32,9 @@ class Sistema:
 
     def __init__(self, intervalo=config.INTERVALO_TICK, n=config.N_PROPORCAO,
                  semente=None, latencia=config.LATENCIA_MOCK,
-                 servidor=None, conexoes_fe=None, nomes_demo=None):
+                 servidor=None, conexoes_fe=None, nomes_demo=None, dia_compartilhado=None):
         self.n = n
-        self.contador = ContadorTempo(intervalo)
+        self.contador = ContadorTempo(intervalo, dia_compartilhado)
 
         # HELENA: guarda tudo que as threads compartilham
         self.estado = EstadoTerminal(self.contador, config.MEDICOS)
@@ -165,12 +165,12 @@ def main():
 def executar_integrado(fila_requisicoes, conn_servidor, conexoes_fe,
                        intervalo=config.INTERVALO_TICK, n=config.N_PROPORCAO,
                        gui=True, duracao=0, chegadas=0, nomes_demo=None,
-                       log="logs/terminal.log", pos=None):
+                       log="logs/terminal.log", pos=None, dia_compartilhado=None):
     """Ponto de entrada do PROCESSO Terminal na Entrega 2 (sistema.py)."""
     from integracao import ClienteServidor
     servidor = ClienteServidor(fila_requisicoes, conn_servidor)
     sis = Sistema(intervalo, n, servidor=servidor, conexoes_fe=conexoes_fe,
-                  nomes_demo=nomes_demo)
+                  nomes_demo=nomes_demo, dia_compartilhado=dia_compartilhado)
     if log:
         ouvinte_arquivo(sis.estado, log)
 

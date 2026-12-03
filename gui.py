@@ -170,17 +170,23 @@ class JanelaTerminal:
     def _perguntar_prioridade(self, nome):
         """Chamada pela THREAD DE CHEGADA (não pela GUI). Posta a pergunta e
         dorme até a GUI responder; a GUI nunca é bloqueada."""
-        p = _Pergunta(nome)
-        self.perguntas.put(p)
-        if not p.evento.wait(timeout=300):
-            return False                       # sem resposta: trata como comum
+        with self.sis.contador.instante() as (valor, dia, _):
+            if valor == FIM_DO_DIA:
+                return False
+            p = _Pergunta(nome)
+            self.perguntas.put(p)
+        fim = time.monotonic() + 300
+        while not p.evento.wait(0.2):
+            if not self.sis.contador.dia_aberto(dia) or time.monotonic() >= fim:
+                p.evento.set()
+                return False
         return p.resposta
 
     def _tratar_pergunta(self):
         if self._dialogo_aberto:
             return
         p = self.perguntas.try_get()
-        if p is None:
+        if p is None or p.evento.is_set():
             return
         self._dialogo_aberto = True
         try:
@@ -215,13 +221,13 @@ class JanelaTerminal:
         self.lbl_hora.config(text=horario_str(valor))
         turno = turno_de(valor)
         if valor == FIM_DO_DIA:
-            txt = "Fim do expediente (reinicia no próximo tick)"
+            txt = "Fim do expediente. Aguardando o próximo dia."
         elif turno is None:
             txt = "Intervalo de almoço: clínica fechada"
         else:
             nome = "manhã" if turno == "manha" else "tarde"
             txt = f"Turno da {nome} - " + ("chegadas abertas" if aceita_chegada(valor)
-                                           else "não aceita novas chegadas (após 17:00)")
+                                           else "chegadas encerradas às 17:00")
         self.lbl_turno.config(text=txt)
         self.lbl_dia.config(text=f"Dia {dia}   |   contador = {valor}   |   "
                                  f"{self.sis.contador.intervalo:g} s reais por hora")

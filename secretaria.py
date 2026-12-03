@@ -36,10 +36,8 @@ from simulados import nome_unico
 
 
 class _Proposta:
-    """Proposta pendente: a Thread Sessão espera em `decidida` até a GUI
-    preencher `aceita`. O Event faz o papel de variável de condição de uso
-    único (a escrita de `aceita` acontece ANTES do set(), e a leitura
-    DEPOIS do wait(), logo não há corrida)."""
+    """A GUI escreve `aceita` antes de sinalizar `decidida`. A Thread Sessão
+    também sinaliza ao sair da espera, para retirar a proposta da GUI."""
 
     def __init__(self, paciente, medico, data, horario):
         self.paciente, self.medico = paciente, medico
@@ -79,6 +77,8 @@ class Secretaria:
     # ------------------------------------------------ API (GUI / gerador)
     def solicitar(self, paciente, medico):
         with self._mutex:
+            if self._parar.is_set():
+                return
             self._nao_concluidos += 1          # conta ANTES de enfileirar
         self.pedidos.put((paciente, medico))
 
@@ -139,21 +139,36 @@ class Secretaria:
         if resp[0] == P.ERRO:
             self.reg.emitir("erro", f"Servidor: {resp[1]}")
             return
+        if resp[0] == P.CANCELADO:
+            self._cancelada(resp[1])
+            return
 
         _, med, dia, data, horario = resp
         hora = f"{8 + horario:02d}:00"
         self.reg.emitir("info", f"Proposta para {paciente}: {med} em {data} às {hora}.")
-        aceita = self._decidir(_Proposta(paciente, med, data, horario))
+        proposta = _Proposta(paciente, med, data, horario)
+        try:
+            aceita = self._decidir(proposta)
+        finally:
+            proposta.decidida.set()               # a GUI pode retirar a proposta
 
-        if not aceita:
-            self.conn.send((P.RECUSA,))            # negativa: encerra a sessão
-            self._contar("recusados")
-            self.reg.emitir("recusa", f"Recusado: {paciente} ({med}, {data} {hora}). "
-                                      f"Sessão encerrada.")
-            return
-        self.conn.send((P.CONFIRMA,))
-        ack = self.conn.recv()                     # (AGENDADO, ...)
-        if ack[0] == P.AGENDADO:
+        if not self.conn.poll():
+            try:
+                self.conn.send((P.CONFIRMA if aceita else P.RECUSA,))
+            except (EOFError, OSError):
+                # O servidor pode ter enviado CANCELADO enquanto a decisão saía.
+                if not self.conn.poll():
+                    raise
+            else:
+                if not aceita:
+                    self._contar("recusados")
+                    self.reg.emitir("recusa", f"Recusado: {paciente} ({med}, {data} {hora}). "
+                                              f"Sessão encerrada.")
+                    return
+        ack = self.conn.recv()
+        if ack[0] == P.CANCELADO:
+            self._cancelada(ack[1])
+        elif ack[0] == P.AGENDADO:
             self._contar("agendados")
             with self._mutex:
                 self._agendamentos.append(f"{data} {hora}  {med:<12} {paciente}")
@@ -165,11 +180,17 @@ class Secretaria:
             return random.random() < self.prob_confirmar
         self.propostas.put(prop)                   # a GUI mostra
         while not prop.decidida.wait(0.2):         # dorme até o clique
-            if self._parar.is_set():
+            if self._parar.is_set() or self.conn.poll():
                 return False
             if self.automatica():                  # mudou para automático
                 return random.random() < self.prob_confirmar
         return prop.aceita
+
+    def _cancelada(self, motivo):
+        with self._mutex:
+            self._desconectado = True
+            self._parar.set()
+        self.reg.emitir("recusa", motivo)
 
     def _contar(self, chave):
         with self._mutex:
@@ -302,7 +323,7 @@ class JanelaSecretaria:
                                               f"às {8 + p.horario:02d}:00")
                     self.btn_sim.config(state="normal")
                     self.btn_nao.config(state="normal")
-            elif self.proposta.decidida.is_set():     # resolvida pelo modo auto
+            elif self.proposta.decidida.is_set():
                 self.proposta = None
                 self.lbl_prop.config(text="(nenhuma)")
                 self.btn_sim.config(state="disabled")

@@ -23,6 +23,7 @@ PROPOSTA = "PROPOSTA"        # (PROPOSTA, medico, dia, "dd/mm/aaaa", horario)
 SEM_HORARIO = "SEM_HORARIO"  # (SEM_HORARIO, medico)   agenda lotada
 ERRO = "ERRO"                # (ERRO, texto)
 AGENDADO = "AGENDADO"        # (AGENDADO, medico, dia, "dd/mm/aaaa", horario)
+CANCELADO = "CANCELADO"      # (CANCELADO, motivo)  proposta cancelada no encerramento
 
 # ---- Secretária -> Servidor (pipe de sessão) ----
 CONFIRMA = "CONFIRMA"        # (CONFIRMA,)  resposta afirmativa

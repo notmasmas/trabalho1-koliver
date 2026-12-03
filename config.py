@@ -31,7 +31,7 @@ ARQUIVO_AGENDA = "dados/agenda.txt"
 # De quantos em quantos segundos a Thread de Persistência grava a agenda.
 INTERVALO_PERSISTENCIA = 5.0
 
-# Dia de operação do sistema (D). O servidor agenda a partir de D + 1.
+# Dia inicial de operação do sistema (D). O servidor agenda a partir de D + 1.
 # O dia 1 corresponde à data "inicio" gravada no arquivo da agenda.
 DIA_CORRENTE = 1
 

@@ -29,7 +29,8 @@ A SOLUÇÃO
     médico específico; só esperamos o semáforo de eventos.
 
 LOCKS: `_mutex` (só protege `_livres`) nunca é segurado ao mesmo tempo que
-o mutex de uma fila (try_get é chamado FORA dele). Sem aninhamento.
+o mutex de uma fila. A seleção e o registro do atendimento usam o mesmo
+lock do relógio para respeitar o fim do expediente.
 
 REGRA DE NEGÓCIO: médicos só iniciam consultas em turno (contador 0-3 ou
 6-9). Fora disso os OKs permanecem em `_livres` e o próximo tick reabre a
@@ -84,6 +85,13 @@ class ControleAgendados(threading.Thread):
         with self._mutex:
             return list(self._livres)
 
+    def desconectar(self, medico):
+        with self.estado.contador.instante():
+            with self._mutex:
+                if medico in self._livres:
+                    self._livres.remove(medico)
+            self.estado.atendimentos.terminar(medico)
+
     def parar(self):
         self._parar.set()
 
@@ -101,20 +109,22 @@ class ControleAgendados(threading.Thread):
 
     def _despachar(self):
         est = self.estado
-        if not pode_atender(est.contador.ler()):
-            return        # almoço/fechado: OKs continuam guardados em _livres
-
-        with self._mutex:
-            candidatos = list(self._livres)     # cópia: soltamos o mutex já
-
-        for medico in candidatos:               # ordem do OK => justo
-            pac = est.agendados[medico].try_get()   # não bloqueia; cabeça da fila
-            if pac is None:
-                continue                        # este médico espera; os outros seguem
-            with self._mutex:
-                self._livres.remove(medico)
-            est.atendimentos.iniciar(medico, pac.nome)   # ANTES de enviar
-            self.canais[medico].put(pac.nome)            # envia nome ao FE
+        for medico in self.livres():
+            with est.contador.instante() as (valor, _, _):
+                if not pode_atender(valor):
+                    return
+                with self._mutex:
+                    if medico not in self._livres:
+                        continue
+                pac = est.agendados[medico].try_get()
+                if pac is None:
+                    continue
+                with self._mutex:
+                    self._livres.remove(medico)
+                est.atendimentos.iniciar(medico, pac.nome)
+            if self.canais[medico].put(pac.nome) is False:
+                est.atendimentos.terminar(medico)
+                continue
             est.emitir("atendimento",
                        f"{medico} chamou {pac.nome} "
                        f"(consulta das {horario_str(pac.horario)}).")

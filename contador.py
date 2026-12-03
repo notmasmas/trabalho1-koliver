@@ -1,4 +1,7 @@
 import threading
+from contextlib import contextmanager
+
+from config import DIA_CORRENTE
 
 FIM_DO_DIA = 10          # valor que representa 18:00
 TICKS_MANHA = range(0, 4)    # 08:00-11:59  -> contadores 0..3
@@ -26,7 +29,7 @@ def horario_str(valor):
 
 
 class ContadorTempo(threading.Thread):
-    def __init__(self, intervalo=5.0): # HELENA: valor padrão é 5 segundos reais por hora na clínica
+    def __init__(self, intervalo=5.0, dia_compartilhado=None):
         super().__init__(name="ContadorTempo", daemon=True) # HELENA: daemon permite que o programa encerre mesmo com essa thread ainda rodando
         self.intervalo = intervalo
 
@@ -38,19 +41,28 @@ class ContadorTempo(threading.Thread):
         """
         self._cond = threading.Condition()
         self._valor = 0
-        self._dia = 1
+        self._dia_compartilhado = dia_compartilhado
+        self._dia = DIA_CORRENTE if dia_compartilhado is None else dia_compartilhado.value
         self._versao = 0
         self._parado = False
         self._parar_evt = threading.Event() # HELENA: objeto que a thread usa pra sinalizar que deve parar
         self._callbacks = []
+        self._pode_reiniciar = lambda: True
 
     # ---------------- thread ----------------
     def run(self):
         while not self._parar_evt.wait(self.intervalo):
             with self._cond:                        # HELENA: usando o "mutex" (essa área é protegida)
-                if self._valor >= FIM_DO_DIA:       # HELENA: reinicia os valores quando acaba o dia
-                    self._valor = 0
+                if self._parado:
+                    return
+                if self._valor == FIM_DO_DIA:
+                    self._cond.wait_for(lambda: self._parado or self._pode_reiniciar())
+                    if self._parado:
+                        return
                     self._dia += 1
+                    if self._dia_compartilhado is not None:
+                        self._dia_compartilhado.value = self._dia
+                    self._valor = 0
                     evento = "reinicio"
                 else:
                     self._valor += 1
@@ -74,6 +86,24 @@ class ContadorTempo(threading.Thread):
     def snapshot(self):
         with self._cond:                           # HELENA: lê o valor do contador, dia e versão com mutex (essa área é protegida)
             return self._valor, self._dia, self._versao
+
+    @contextmanager
+    def instante(self):
+        """Mantém o relógio estável durante uma alteração das filas do Terminal."""
+        with self._cond:
+            yield self._valor, self._dia, self._versao
+
+    def dia_aberto(self, dia=None):
+        with self._cond:
+            return (not self._parado and self._valor < FIM_DO_DIA
+                    and (dia is None or dia == self._dia))
+
+    def aguardar_antes_de_reiniciar(self, condicao):
+        self._pode_reiniciar = condicao
+
+    def notificar_termino(self):
+        with self._cond:
+            self._cond.notify_all()
 
 
     def esperar_mudanca(self, versao_vista, timeout=None):
