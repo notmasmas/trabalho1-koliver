@@ -556,3 +556,43 @@
 09:51:04 info        [11:00] Plantonista está disponível.
 09:51:04 atendimento [11:00] Plantonista chamou Bruno 8 (comum; chegou às 09:00). Prioritários restantes no bloco: 3.
 09:51:07 info        [12:00] Plantonista está disponível.
+16:43:59 info        [08:00] Dr. Silva está disponível.
+16:43:59 info        [08:00] Dra. Costa está disponível.
+16:43:59 info        [08:00] Dr. Souza está disponível.
+16:43:59 info        [08:00] Dra. Lima está disponível.
+16:43:59 info        [08:00] Dr. Pereira está disponível.
+16:43:59 info        [08:00] Plantonista está disponível.
+16:44:50 info        [18:00] Fim do expediente do dia 1 (0 pacientes retirados das filas).
+16:44:55 info        [08:00] Novo dia (2): expediente aberto.
+16:45:45 info        [18:00] Fim do expediente do dia 2 (0 pacientes retirados das filas).
+16:45:50 info        [08:00] Novo dia (3): expediente aberto.
+16:46:40 info        [18:00] Fim do expediente do dia 3 (0 pacientes retirados das filas).
+16:46:45 info        [08:00] Novo dia (4): expediente aberto.
+16:47:35 info        [18:00] Fim do expediente do dia 4 (0 pacientes retirados das filas).
+16:47:40 info        [08:00] Novo dia (5): expediente aberto.
+16:48:30 info        [18:00] Fim do expediente do dia 5 (0 pacientes retirados das filas).
+16:48:35 info        [08:00] Novo dia (6): expediente aberto.
+16:49:25 info        [18:00] Fim do expediente do dia 6 (0 pacientes retirados das filas).
+16:49:30 info        [08:00] Novo dia (7): expediente aberto.
+16:49:33 chegada     [08:00] Pedro Ferreira: consulta agendada com Dra. Lima às 08:00. Aguarde ser chamado.
+16:49:33 atendimento [08:00] Dra. Lima chamou Pedro Ferreira (consulta das 08:00).
+16:49:35 info        [08:00] Dra. Lima terminou o atendimento de Pedro Ferreira.
+16:49:35 info        [08:00] Dra. Lima está disponível.
+16:50:08 info        [15:00] Front end de Dra. Lima desconectou.
+16:50:10 info        [16:00] Front end de Dr. Silva desconectou.
+16:50:11 info        [16:00] Front end de Dr. Souza desconectou.
+16:50:12 info        [16:00] Front end de Plantonista desconectou.
+16:50:13 info        [16:00] Front end de Dr. Pereira desconectou.
+16:50:13 info        [16:00] Front end de Dra. Costa desconectou.
+17:19:27 info        [08:00] Dr. Silva está disponível.
+17:19:27 info        [08:00] Dra. Costa está disponível.
+17:19:27 info        [08:00] Dr. Souza está disponível.
+17:19:27 info        [08:00] Dra. Lima está disponível.
+17:19:27 info        [08:00] Dr. Pereira está disponível.
+17:19:27 info        [08:00] Plantonista está disponível.
+17:23:22 info        [08:00] Dr. Silva está disponível.
+17:23:22 info        [08:00] Dra. Costa está disponível.
+17:23:22 info        [08:00] Dr. Souza está disponível.
+17:23:22 info        [08:00] Dra. Lima está disponível.
+17:23:22 info        [08:00] Dr. Pereira está disponível.
+17:23:22 info        [08:00] Plantonista está disponível.

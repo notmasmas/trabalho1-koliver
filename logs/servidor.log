@@ -1,0 +1,17 @@
+16:43:59 info        Agenda carregada de dados/agenda.txt: 97 consultas (0 linhas ignoradas).
+16:43:59 info        Servidor no ar. Agenda de 4 clientes; dia de operação D=1 (07/12/2026).
+16:49:17 pedido      secretaria1: agendar Pedro Ferreira com Dra. Lima.
+16:49:17 info        secretaria1: proposto Dra. Lima em 13/12/2026 08:00 para Pedro Ferreira (reservado).
+16:49:20 ok          secretaria1: AGENDADO Pedro Ferreira com Dra. Lima em 13/12/2026 08:00.
+16:49:25 persistencia Agenda gravada em dados/agenda.txt (98 consultas, versão 1).
+16:49:33 pedido      terminal: Pedro Ferreira -> Dra. Lima às 08:00 (dia 7).
+16:50:14 info        Thread Principal encerrada (não aceita mais pedidos).
+16:50:14 persistencia Agenda gravada em dados/agenda.txt (98 consultas, versão 1).
+17:19:25 info        Agenda carregada de dados/agenda.txt: 98 consultas (0 linhas ignoradas).
+17:19:26 info        Servidor no ar. Agenda de 4 clientes; dia de operação D=1 (07/12/2026).
+17:19:52 info        Thread Principal encerrada (não aceita mais pedidos).
+17:19:52 persistencia Agenda gravada em dados/agenda.txt (98 consultas, versão 0).
+17:23:21 info        Agenda carregada de dados/agenda.txt: 98 consultas (0 linhas ignoradas).
+17:23:21 info        Servidor no ar. Agenda de 4 clientes; dia de operação D=1 (07/12/2026).
+17:23:26 info        Thread Principal encerrada (não aceita mais pedidos).
+17:23:26 persistencia Agenda gravada em dados/agenda.txt (98 consultas, versão 0).
