@@ -97,7 +97,7 @@ def montar(args):
                          args=(fila, term_srv, conexoes_fe, args.intervalo, args.n,
                                not args.sem_gui, args.duracao, args.chegadas, nomes),
                          kwargs={"pos": next(proxima), "dia_compartilhado": dia})
-    return fila, p_srv, p_term, procs, pai
+    return fila, p_srv, p_term, procs, pai, dia
 
 
 def main():
@@ -130,7 +130,7 @@ def main():
         args.duracao = 60
 
     agenda_mod.garantir_arquivo(args.agenda, config.MEDICOS, regenerar=args.nova_agenda)
-    fila, p_srv, p_term, outros, conns_pai = montar(args)
+    fila, p_srv, p_term, outros, conns_pai, dia = montar(args)
 
     p_srv.start()
     for p in outros:
